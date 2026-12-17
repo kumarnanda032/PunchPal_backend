@@ -1,3 +1,4 @@
+import functools
 import hmac
 import os
 import re
@@ -19,6 +20,9 @@ from pymongo import ASCENDING, DESCENDING, MongoClient
 from pymongo.errors import DuplicateKeyError
 
 load_dotenv()
+
+# Show log lines immediately (Python otherwise holds back print() output on Render)
+print = functools.partial(print, flush=True)
 
 # ------------------------------------------------------------------ config
 MONGODB_URI = os.environ["MONGODB_URI"]

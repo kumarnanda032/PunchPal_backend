@@ -114,7 +114,7 @@ app.add_middleware(
 )
 
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 def health():
     client.admin.command("ping")
     return {"status": "ok"}
@@ -486,6 +486,9 @@ def _parse_clock(text, day: date) -> datetime | None:
     return datetime.combine(day, t, tzinfo=IST)
 
 
+FETCH_NOTES: dict[str, str] = {}  # last problem per Emp ID (shown in dry-run reports)
+
+
 def _fetch_today_row(roll_no: str, day: date) -> dict | None:
     """Today's row from the staff attendance API, or None if it can't be read."""
     try:
@@ -493,18 +496,32 @@ def _fetch_today_row(roll_no: str, day: date) -> dict | None:
             ATTENDANCE_URL,
             json={"month": day.month, "year": day.year, "EmployeeCode": roll_no},
             headers={"X-API-KEY": ATTENDANCE_API_KEY},
-            timeout=20,
+            timeout=httpx.Timeout(15.0, connect=8.0),
             verify=ATTENDANCE_VERIFY_SSL,
         )
-        data = res.json()
-    except (httpx.HTTPError, ValueError):
+    except httpx.TimeoutException:
+        FETCH_NOTES[roll_no] = "attendance API timed out"
         return None
-    if res.status_code != 200 or not isinstance(data, dict):
+    except httpx.HTTPError as exc:
+        FETCH_NOTES[roll_no] = f"attendance API unreachable ({type(exc).__name__})"
+        return None
+    if res.status_code != 200:
+        FETCH_NOTES[roll_no] = f"attendance API answered HTTP {res.status_code}"
+        return None
+    try:
+        data = res.json()
+    except ValueError:
+        FETCH_NOTES[roll_no] = "attendance API answer is not JSON"
+        return None
+    if not isinstance(data, dict):
+        FETCH_NOTES[roll_no] = "attendance API answer has an unexpected shape"
         return None
     want = day.strftime("%d-%m-%Y")
     for row in data.get("Attendance") or []:
         if isinstance(row, dict) and row.get("date") == want:
+            FETCH_NOTES.pop(roll_no, None)
             return row
+    FETCH_NOTES[roll_no] = f"no row for {want} in the attendance answer"
     return None
 
 
@@ -593,24 +610,41 @@ def _store_notification(title: str, body: str, to: list[str]) -> str:
 
 
 def run_attendance_reminders(now: datetime | None = None, dry_run: bool = False) -> dict:
+    started = datetime.now()
     now = (now or datetime.now(IST)).astimezone(IST)
     day = now.date()
     rolls = sorted({r for r in devices.distinct("roll_no") if r})
 
-    def work(roll: str) -> list[dict]:
+    def work(roll: str):
+        info: dict = {"roll_no": roll}
         try:
             sched = _get_schedule(roll, day)
-            if not sched or sched.get("holiday"):
-                return []
+            if not sched:
+                info["status"] = "no attendance data: " + FETCH_NOTES.get(roll, "unknown reason")
+                return [], info
+            info["in_time"] = sched.get("in_time")
+            info["out_time"] = sched.get("out_time")
+            if sched.get("holiday"):
+                info["status"] = "holiday"
+                return [], info
             in_dt = _parse_clock(sched.get("in_time"), day)
             out_dt = _parse_clock(sched.get("out_time"), day)
             due = []
-            if in_dt and in_dt - timedelta(minutes=MORNING_LEAD_MIN) <= now < in_dt:
-                due.append("morning")
+            if in_dt:
+                info["morning_window"] = (
+                    f"{(in_dt - timedelta(minutes=MORNING_LEAD_MIN)):%H:%M} to {in_dt:%H:%M}"
+                )
+                if in_dt - timedelta(minutes=MORNING_LEAD_MIN) <= now < in_dt:
+                    due.append("morning")
             if out_dt:
                 start = out_dt + timedelta(minutes=EVENING_DELAY_MIN)
-                if start <= now < start + timedelta(minutes=EVENING_WINDOW_MIN):
+                stop = start + timedelta(minutes=EVENING_WINDOW_MIN)
+                info["evening_window"] = f"{start:%H:%M} to {stop:%H:%M}"
+                if start <= now < stop:
                     due.append("evening")
+            if not due:
+                info["status"] = "no reminder window is open now"
+                return [], info
             due = [
                 s for s in due
                 if not reminder_log.find_one(
@@ -618,37 +652,54 @@ def run_attendance_reminders(now: datetime | None = None, dry_run: bool = False)
                 )
             ]
             if not due:
-                return []
+                info["status"] = "already sent today"
+                return [], info
             row = _fetch_today_row(roll, day)  # fresh check: has the user punched by now?
             if row is None:
-                return []
+                info["status"] = "no attendance data: " + FETCH_NOTES.get(roll, "unknown reason")
+                return [], info
             done = []
             for session in due:
                 if not _needs_reminder(row, session):
+                    info["status"] = f"{session}: already punched, on leave or not needed"
                     continue
                 text = _reminder_text(roll, session, day)
                 if dry_run:
+                    info["status"] = f"{session}: reminder due (dry run, not sent)"
                     done.append({"roll_no": roll, "session": session, "message": text, "sent": False})
                     continue
                 if _claim(roll, day, session):
                     nid = _store_notification(REMINDER_TITLE, text, [roll])
                     _send_push(nid, REMINDER_TITLE, text, [roll])
+                    info["status"] = f"{session}: reminder sent"
                     done.append({"roll_no": roll, "session": session, "message": text, "sent": True})
-            return done
+            return done, info
         except Exception as exc:  # noqa: BLE001  one bad user must not stop the others
             print(f"[reminders] {roll}: {exc}")
-            return []
+            info["status"] = f"error: {exc}"
+            return [], info
 
     with ThreadPoolExecutor(max_workers=max(1, JOB_WORKERS)) as pool:
         results = list(pool.map(work, rolls))
-    reminders = [item for sub in results for item in sub]
-    print(f"[reminders] {now:%Y-%m-%d %H:%M} users={len(rolls)} reminders={len(reminders)} dry_run={dry_run}")
-    return {
+    reminders = [item for done, _ in results for item in done]
+    seconds = round((datetime.now() - started).total_seconds(), 1)
+    problems = [i for _, i in results if str(i.get("status", "")).startswith(("no attendance data", "error"))]
+    print(
+        f"[reminders] {now:%Y-%m-%d %H:%M} users={len(rolls)} reminders={len(reminders)} "
+        f"problems={len(problems)} took={seconds}s dry_run={dry_run}"
+    )
+    for i in problems[:5]:
+        print(f"[reminders]   {i['roll_no']}: {i['status']}")
+    out = {
         "time": now.isoformat(),
         "dry_run": dry_run,
         "users_checked": len(rolls),
+        "seconds": seconds,
         "reminders": reminders,
     }
+    if dry_run:
+        out["users"] = [i for _, i in results]
+    return out
 
 
 @app.post("/jobs/attendance-reminders")

@@ -30,6 +30,7 @@
 | POST | /notifications/{id}/read?roll_no= | mark one as read |
 | POST | /notifications/read-all?roll_no= | mark all as read |
 | POST | /notifications | send a notification (header X-Admin-Key) and a push to the phones |
+| POST | /jobs/attendance-reminders | called every 5 minutes by a scheduler (header X-Cron-Key); sends the morning/evening punch reminders. Add ?dry_run=true to only see what would be sent |
 
 ## Render
 - Root Directory: backend

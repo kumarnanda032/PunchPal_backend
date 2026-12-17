@@ -1,8 +1,10 @@
 import hmac
 import os
 import re
-from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import firebase_admin
 import httpx
@@ -26,6 +28,19 @@ ALLOWED_ORIGINS = [
     o.strip().rstrip("/") for o in os.getenv("ALLOWED_ORIGINS", "*").split(",")
 ]
 ADMIN_KEY = os.getenv("ADMIN_KEY", "")
+
+# Attendance reminders (see the "attendance reminders" section at the end of this file)
+CRON_KEY = os.getenv("CRON_KEY", "")
+ATTENDANCE_URL = os.getenv(
+    "ATTENDANCE_URL", "https://upskill.adityauniversity.in/staffattendance/api/"
+)
+ATTENDANCE_API_KEY = os.getenv("ATTENDANCE_API_KEY", "")
+ATTENDANCE_VERIFY_SSL = os.getenv("ATTENDANCE_VERIFY_SSL", "true").lower() != "false"
+MORNING_LEAD_MIN = int(os.getenv("MORNING_LEAD_MIN", "10"))    # minutes BEFORE the in time
+EVENING_DELAY_MIN = int(os.getenv("EVENING_DELAY_MIN", "5"))   # minutes AFTER the out time
+EVENING_WINDOW_MIN = int(os.getenv("EVENING_WINDOW_MIN", "60"))  # how long the evening reminder stays valid
+JOB_WORKERS = int(os.getenv("JOB_WORKERS", "8"))
+IST = ZoneInfo("Asia/Kolkata")
 MAYA_LOGIN_URL = os.getenv(
     "MAYA_LOGIN_URL", "https://api.maya.adityauniversity.in/node/api/login"
 )
@@ -41,6 +56,8 @@ db = client[DB_NAME]
 users = db[USERS_COLLECTION]
 devices = db["devices"]
 notifications = db["notifications"]
+schedules = db["schedules"]          # each user's in/out time for today (cache)
+reminder_log = db["reminder_log"]    # which reminders were already sent
 
 
 def _safe_index(collection, keys, **kwargs) -> None:
@@ -55,6 +72,14 @@ _safe_index(users, [("roll_no", ASCENDING)], unique=True)
 _safe_index(devices, [("token", ASCENDING)], unique=True)
 _safe_index(devices, [("roll_no", ASCENDING)])
 _safe_index(notifications, [("created_at", DESCENDING)])
+_safe_index(schedules, [("roll_no", ASCENDING), ("date", ASCENDING)], unique=True)
+_safe_index(schedules, [("fetched_at", ASCENDING)], expireAfterSeconds=3 * 24 * 3600)
+_safe_index(
+    reminder_log,
+    [("roll_no", ASCENDING), ("date", ASCENDING), ("session", ASCENDING)],
+    unique=True,
+)
+_safe_index(reminder_log, [("created_at", ASCENDING)], expireAfterSeconds=60 * 24 * 3600)
 
 
 # ------------------------------------------------------------------ firebase
@@ -436,3 +461,218 @@ def _send_push(notification_id: str, title: str, body: str, to: list[str]) -> No
             f"[push] sent={resp.success_count} failed={resp.failure_count} "
             f"removed={len(dead)}"
         )
+
+
+# ------------------------------------------------------------------ attendance reminders
+# A scheduler (cron-job.org, every 5 minutes) calls POST /jobs/attendance-reminders.
+# For every user that has a registered phone:
+#   morning: from (in time - 10 min) until the in time, if no morning punch is recorded
+#   evening: from (out time + 5 min) for 60 minutes, if no evening punch is recorded
+# The in/out times come from the staff attendance API and differ per user and per day.
+# Each reminder is sent once per user, per day and session (reminder_log).
+REMINDER_TITLE = "Attendance reminder"
+
+
+def _key_ok(given: str | None, expected: str) -> bool:
+    return bool(expected and given and hmac.compare_digest(given.encode(), expected.encode()))
+
+
+def _parse_clock(text, day: date) -> datetime | None:
+    """'09:30 AM' -> that time on `day` (India time)."""
+    try:
+        t = datetime.strptime(str(text).strip().upper(), "%I:%M %p").time()
+    except ValueError:
+        return None
+    return datetime.combine(day, t, tzinfo=IST)
+
+
+def _fetch_today_row(roll_no: str, day: date) -> dict | None:
+    """Today's row from the staff attendance API, or None if it can't be read."""
+    try:
+        res = httpx.post(
+            ATTENDANCE_URL,
+            json={"month": day.month, "year": day.year, "EmployeeCode": roll_no},
+            headers={"X-API-KEY": ATTENDANCE_API_KEY},
+            timeout=20,
+            verify=ATTENDANCE_VERIFY_SSL,
+        )
+        data = res.json()
+    except (httpx.HTTPError, ValueError):
+        return None
+    if res.status_code != 200 or not isinstance(data, dict):
+        return None
+    want = day.strftime("%d-%m-%Y")
+    for row in data.get("Attendance") or []:
+        if isinstance(row, dict) and row.get("date") == want:
+            return row
+    return None
+
+
+def _is_holiday(row: dict) -> bool:
+    return (
+        str(row.get("holiday", "")).strip().lower() == "yes"
+        or str(row.get("full_day", "")).strip().lower() == "holiday"
+    )
+
+
+def _get_schedule(roll_no: str, day: date) -> dict | None:
+    """The user's in/out time for the day. Fetched once a day, then read from MongoDB."""
+    key = {"roll_no": roll_no, "date": day.isoformat()}
+    cached = schedules.find_one(key)
+    if cached:
+        return cached
+    row = _fetch_today_row(roll_no, day)
+    if row is None:
+        return None
+    sched = {
+        **key,
+        "in_time": str(row.get("mrng_act_in_time", "")),
+        "out_time": str(row.get("afternoon_act_out_time", "")),
+        "holiday": _is_holiday(row),
+        "fetched_at": datetime.now(timezone.utc),
+    }
+    schedules.update_one(key, {"$set": sched}, upsert=True)
+    return sched
+
+
+def _needs_reminder(row: dict, session: str) -> bool:
+    """True only if nothing was punched for this session and it is not a holiday/leave."""
+    if _is_holiday(row):
+        return False
+    status_key, record_key = (
+        ("mrng", "mrng_first_record") if session == "morning"
+        else ("afternoon", "afternoon_last_record")
+    )
+    status = str(row.get(status_key, "")).strip().lower()
+    record = str(row.get(record_key, "")).strip()
+    punched = record not in ("", "-")
+    return (not punched) and status in ("coming soon", "absent", "")
+
+
+def _reminder_text(roll_no: str, session: str, day: date) -> str:
+    d = day.strftime("%d/%m/%Y")
+    if session == "morning":
+        return (
+            f"Dear Staff ({roll_no}), you have not punched your biometric attendance "
+            f"for the morning session today({d}) . ADITYA UNIVERSITY"
+        )
+    return (
+        f"Dear Staff ({roll_no}), you have not punched your biometric attendance "
+        f"for the evening session today({d}) . ADITYA UNIVERSITY, "
+        f"if alredy punch ignore this message"
+    )
+
+
+def _claim(roll_no: str, day: date, session: str) -> bool:
+    """Reserve this reminder so it is sent only once (safe if two job runs overlap)."""
+    try:
+        reminder_log.insert_one(
+            {
+                "roll_no": roll_no,
+                "date": day.isoformat(),
+                "session": session,
+                "created_at": datetime.now(timezone.utc),
+            }
+        )
+        return True
+    except DuplicateKeyError:
+        return False
+
+
+def _store_notification(title: str, body: str, to: list[str]) -> str:
+    result = notifications.insert_one(
+        {
+            "title": title,
+            "body": body,
+            "to": to,
+            "read_by": [],
+            "created_at": datetime.now(timezone.utc),
+        }
+    )
+    return str(result.inserted_id)
+
+
+def run_attendance_reminders(now: datetime | None = None, dry_run: bool = False) -> dict:
+    now = (now or datetime.now(IST)).astimezone(IST)
+    day = now.date()
+    rolls = sorted({r for r in devices.distinct("roll_no") if r})
+
+    def work(roll: str) -> list[dict]:
+        try:
+            sched = _get_schedule(roll, day)
+            if not sched or sched.get("holiday"):
+                return []
+            in_dt = _parse_clock(sched.get("in_time"), day)
+            out_dt = _parse_clock(sched.get("out_time"), day)
+            due = []
+            if in_dt and in_dt - timedelta(minutes=MORNING_LEAD_MIN) <= now < in_dt:
+                due.append("morning")
+            if out_dt:
+                start = out_dt + timedelta(minutes=EVENING_DELAY_MIN)
+                if start <= now < start + timedelta(minutes=EVENING_WINDOW_MIN):
+                    due.append("evening")
+            due = [
+                s for s in due
+                if not reminder_log.find_one(
+                    {"roll_no": roll, "date": day.isoformat(), "session": s}
+                )
+            ]
+            if not due:
+                return []
+            row = _fetch_today_row(roll, day)  # fresh check: has the user punched by now?
+            if row is None:
+                return []
+            done = []
+            for session in due:
+                if not _needs_reminder(row, session):
+                    continue
+                text = _reminder_text(roll, session, day)
+                if dry_run:
+                    done.append({"roll_no": roll, "session": session, "message": text, "sent": False})
+                    continue
+                if _claim(roll, day, session):
+                    nid = _store_notification(REMINDER_TITLE, text, [roll])
+                    _send_push(nid, REMINDER_TITLE, text, [roll])
+                    done.append({"roll_no": roll, "session": session, "message": text, "sent": True})
+            return done
+        except Exception as exc:  # noqa: BLE001  one bad user must not stop the others
+            print(f"[reminders] {roll}: {exc}")
+            return []
+
+    with ThreadPoolExecutor(max_workers=max(1, JOB_WORKERS)) as pool:
+        results = list(pool.map(work, rolls))
+    reminders = [item for sub in results for item in sub]
+    print(f"[reminders] {now:%Y-%m-%d %H:%M} users={len(rolls)} reminders={len(reminders)} dry_run={dry_run}")
+    return {
+        "time": now.isoformat(),
+        "dry_run": dry_run,
+        "users_checked": len(rolls),
+        "reminders": reminders,
+    }
+
+
+@app.post("/jobs/attendance-reminders")
+def attendance_reminders_job(
+    background_tasks: BackgroundTasks,
+    dry_run: bool = Query(False),
+    at: str | None = Query(None),
+    x_cron_key: str | None = Header(default=None),
+):
+    if not (_key_ok(x_cron_key, CRON_KEY) or _key_ok(x_cron_key, ADMIN_KEY)):
+        raise HTTPException(403, "Not allowed.")
+    if not ATTENDANCE_API_KEY:
+        raise HTTPException(503, "ATTENDANCE_API_KEY is not set on the server.")
+    if at and not dry_run:
+        raise HTTPException(400, "The 'at' test time works only with dry_run=true.")
+    when = None
+    if at:
+        try:
+            when = datetime.fromisoformat(at)
+        except ValueError:
+            raise HTTPException(400, "Use a time like 2026-12-17T09:21")
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=IST)
+    if dry_run:
+        return run_attendance_reminders(when, dry_run=True)
+    background_tasks.add_task(run_attendance_reminders, None, False)
+    return {"status": "started"}

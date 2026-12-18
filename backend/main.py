@@ -429,29 +429,52 @@ def read_one(notification_id: str, roll_no: str = Query(...)):
 
 
 # ------------------------------------------------------------------ push (FCM)
+def _unread_for(roll_no: str) -> int:
+    return notifications.count_documents(
+        {"$and": [_visible(roll_no), {"read_by": {"$ne": roll_no}}]}
+    )
+
+
+def _push_message(token: str, title: str, body: str, notification_id: str, unread: int):
+    """One phone's message. `unread` is the number shown on the app icon (red badge)."""
+    return messaging.Message(
+        token=token,
+        notification=messaging.Notification(title=title, body=body),
+        data={"type": "notification", "id": notification_id, "unread": str(unread)},
+        android=messaging.AndroidConfig(
+            priority="high",
+            notification=messaging.AndroidNotification(notification_count=unread),
+        ),
+        apns=messaging.APNSConfig(
+            payload=messaging.APNSPayload(aps=messaging.Aps(badge=unread, sound="default"))
+        ),
+    )
+
+
 def _send_push(notification_id: str, title: str, body: str, to: list[str]) -> None:
     if not PUSH_ENABLED:
         return
     query = {"roll_no": {"$in": to}} if to else {}
-    tokens = [d["token"] for d in devices.find(query, {"token": 1})]
-    if not tokens:
+    docs = list(devices.find(query, {"token": 1, "roll_no": 1}))
+    if not docs:
         print("[push] no registered devices for this notification")
         return
-    for i in range(0, len(tokens), 500):  # FCM allows 500 tokens per call
-        chunk = tokens[i : i + 500]
-        message = messaging.MulticastMessage(
-            tokens=chunk,
-            notification=messaging.Notification(title=title, body=body),
-            data={"type": "notification", "id": notification_id},
-            android=messaging.AndroidConfig(priority="high"),
-        )
+    unread: dict[str, int] = {}  # each user's own count for the app icon badge
+    messages = []
+    for d in docs:
+        roll = d.get("roll_no", "")
+        if roll not in unread:
+            unread[roll] = max(1, _unread_for(roll))  # this notification is already stored
+        messages.append(_push_message(d["token"], title, body, notification_id, unread[roll]))
+    for i in range(0, len(messages), 500):  # FCM allows 500 messages per call
+        chunk = messages[i : i + 500]
         try:
-            resp = messaging.send_each_for_multicast(message)
+            resp = messaging.send_each(chunk)
         except Exception as exc:  # noqa: BLE001
             print(f"[push] send failed: {exc}")
             continue
         dead = [
-            chunk[j]
+            chunk[j].token
             for j, r in enumerate(resp.responses)
             if not r.success
             and isinstance(
